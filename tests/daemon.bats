@@ -53,6 +53,39 @@ EOF
 	[ "$count" -ge 3 ]
 }
 
+@test "daemon.sh logs a failing refresh.sh tick and keeps looping" {
+	CALL_LOG="$(mktemp)"
+	FAKE_SCRIPTS_DIR="$(mktemp -d)"
+	cp "$SCRIPTS_DIR/lib.sh" "$FAKE_SCRIPTS_DIR/lib.sh"
+	cp "$SCRIPTS_DIR/daemon.sh" "$FAKE_SCRIPTS_DIR/daemon.sh"
+	cat >"$FAKE_SCRIPTS_DIR/refresh.sh" <<EOF
+#!/usr/bin/env bash
+echo tick >>"$CALL_LOG"
+exit 1
+EOF
+	chmod +x "$FAKE_SCRIPTS_DIR/refresh.sh"
+	asc_tmux set-option -g @asc_refresh_interval 1
+
+	"$FAKE_SCRIPTS_DIR/daemon.sh" &
+	DAEMON_PID=$!
+
+	for _ in $(seq 1 35); do
+		count="$(wc -l <"$CALL_LOG" 2>/dev/null || echo 0)"
+		[ "$count" -ge 2 ] && break
+		sleep 0.1
+	done
+
+	kill "$DAEMON_PID" 2>/dev/null || true
+	wait "$DAEMON_PID" 2>/dev/null || true
+	unset DAEMON_PID
+
+	# A failing tick must not wedge the loop: at least 2 ticks ran.
+	count="$(wc -l <"$CALL_LOG")"
+	[ "$count" -ge 2 ]
+	# ...and the failure is visible in the daemon log rather than swallowed.
+	grep -q "refresh.sh exited 1" "$TEST_STATE_HOME/tmux-asc-binder/daemon.log"
+}
+
 @test "daemon.sh kills a stale/duplicate daemon before starting its own loop" {
 	asc_stub_counting_refresh
 	asc_tmux set-option -g @asc_refresh_interval 1

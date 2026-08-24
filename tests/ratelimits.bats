@@ -36,6 +36,11 @@ teardown() {
 	summary="$(asc_tmux show-options -g -v @asc_ratelimit_claudecode_summary)"
 	[[ "$summary" == "5h 23% 2h3"* ]]
 	[[ "$summary" == *" | 7d 14% 6d4h"* ]]
+
+	# updated_at is a diagnostic timestamp of this tick, not derived from the
+	# fixture, so just assert it looks like an RFC3339 UTC timestamp.
+	updated_at="$(asc_tmux show-options -g -v @asc_ratelimit_claudecode_7d_updated_at)"
+	[[ "$updated_at" =~ ^[0-9]{4}-[0-9]{2}-[0-9]{2}T[0-9]{2}:[0-9]{2}:[0-9]{2}Z$ ]]
 }
 
 @test "refresh.sh omits resets_in/resets_at when a window has no resets_at" {
@@ -75,6 +80,7 @@ EOF
 	[ -z "$(asc_tmux show-options -g -v @asc_ratelimit_claudecode_5h_pct 2>/dev/null)" ]
 	[ -z "$(asc_tmux show-options -g -v @asc_ratelimit_claudecode_7d_pct 2>/dev/null)" ]
 	[ -z "$(asc_tmux show-options -g -v @asc_ratelimit_claudecode_summary 2>/dev/null)" ]
+	[ -z "$(asc_tmux show-options -g -v @asc_ratelimit_claudecode_5h_updated_at 2>/dev/null)" ]
 }
 
 @test "refresh.sh clears rate-limit options when @asc_enabled is turned off" {

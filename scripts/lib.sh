@@ -79,18 +79,48 @@ asc_priority() {
 	esac
 }
 
+# ASC_KNOWN_STATES lists every Status.State value this plugin recognizes, in
+# the same priority order as asc_priority (highest first) -- the canonical
+# list for anything that needs to iterate all states (icon seeding, count
+# summaries), so there's one place to update if a new state is ever added.
+ASC_KNOWN_STATES="blocked active done unknown stopped"
+
+# asc_default_icon <state> prints the built-in fallback glyph for a state,
+# with no regard for any @asc_icon_<state> override -- the single source of
+# truth for defaults, used both by asc_icon (read-time fallback) and
+# asc_seed_icon_defaults (write-time seeding, so directly referencing
+# #{@asc_icon_<state>} in a tmux format string works without the user having
+# to `set -g` every state themselves).
+asc_default_icon() {
+	case "$1" in
+	blocked) printf '?' ;;
+	active) printf '*' ;;
+	done) printf '-' ;;
+	stopped) printf 'x' ;;
+	*) printf '.' ;;
+	esac
+}
+
 # asc_icon <state> prints the configured icon for a state, honoring
 # @asc_icon_<state> overrides, falling back to a built-in default glyph.
 asc_icon() {
-	local state="$1" default=""
-	case "$state" in
-	blocked) default='?' ;;
-	active) default='*' ;;
-	done) default='-' ;;
-	stopped) default='x' ;;
-	*) default='.' ;;
-	esac
-	asc_get_option "icon_${state}" "$default"
+	local state="$1"
+	asc_get_option "icon_${state}" "$(asc_default_icon "$state")"
+}
+
+# asc_seed_icon_defaults sets every @asc_icon_<state> global option to its
+# built-in default, using set-option -o so an existing value (e.g. the
+# user's own `set -g @asc_icon_done "✓"` in tmux.conf, sourced before this
+# plugin loads) is never overwritten. This is what makes referencing
+# #{@asc_icon_active} directly in a status-format string work out of the
+# box -- without it, an unset user option renders as an empty string, not
+# its bash-side default (that default only ever applied inside asc_icon,
+# not to the raw tmux option itself).
+asc_seed_icon_defaults() {
+	local state
+	for state in $ASC_KNOWN_STATES; do
+		tmux set-option -gqo "@asc_icon_${state}" "$(asc_default_icon "$state")" 2>/dev/null || true
+	done
 }
 
 # asc_sanitize_key <string> prints <string> with every character outside

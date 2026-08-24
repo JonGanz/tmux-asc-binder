@@ -57,6 +57,13 @@ run-shell ~/.tmux/plugins/tmux-asc-binder/tmux-asc-binder.tmux
 | `@asc_icon_stopped`     | `x`     | Icon for `stopped` state.                                    |
 | `@asc_icon_unknown`     | `.`     | Icon for `unknown` state (and any state this plugin doesn't recognize). |
 
+All five `@asc_icon_*` options are real global tmux options: the plugin seeds each one to its
+default the moment it loads (`set-option -o`, which never overwrites a value you've already set),
+so `#{@asc_icon_active}` etc. can be referenced directly in your own `status-format`/
+`window-status-format` strings without you having to `set -g` every state yourself. To override
+one, `set -g @asc_icon_<state> "..."` anywhere *before* the plugin's `run-shell` line in your
+`tmux.conf` — same as the existing `@asc_icon_done` example a few lines down in this file.
+
 ### Output (set automatically by the refresh loop; reference these in your own config)
 
 | Option                    | Scope   | Description                                          |
@@ -93,6 +100,7 @@ session, so they're exposed as **global** options keyed by provider and window l
 | `@asc_ratelimit_<provider>_<window>_pct`             | Usage for that window, e.g. `23%`.             |
 | `@asc_ratelimit_<provider>_<window>_resets_in`       | Time until reset, e.g. `2h33m` or `6d4h3m` (unset if the provider didn't report a reset time). |
 | `@asc_ratelimit_<provider>_<window>_resets_at`       | Raw RFC3339 reset timestamp (unset if unavailable). |
+| `@asc_ratelimit_<provider>_<window>_updated_at`      | RFC3339 timestamp of the refresh tick that last wrote this window's values. Diagnostic: if this stops advancing, the daemon is stuck — check `~/.local/state/tmux-asc-binder/daemon.log`. |
 | `@asc_ratelimit_<provider>_summary`                  | All of that provider's windows pre-joined with `\| `, e.g. `5h 23% 2h33m \| 7d 14% 6d4h3m`. |
 
 `<provider>` and `<window>` are the raw values from `agent-status rate-limits --json`
@@ -105,6 +113,26 @@ set -g status-right 'claude | #{@asc_ratelimit_claudecode_summary}'
 
 Like the pane/window/session options, these are only set while the provider is actually reporting
 rate limits, and are unset again if that stops (or `@asc_enabled` is turned off).
+
+### Counts (`agent-status list`)
+
+A summary of how many tracked agents (across every provider/multiplexer, not just tmux ones) are
+currently in each state — global, like rate limits, since it's a board-wide total rather than
+anything scoped to a pane/window/session:
+
+| Option                    | Description                                                    |
+|---------------------------|------------------------------------------------------------------|
+| `@asc_count_<state>`      | Number of tracked agents currently in `<state>` (e.g. `@asc_count_active`). Only set for states with at least one agent — a state with zero agents has no option at all rather than `0`. |
+| `@asc_counts_summary`     | All non-zero counts pre-joined as `<icon><count>` pairs, one space-separated, in the same priority order used elsewhere (`blocked > active > done > unknown > stopped`) — e.g. `?1 *3 -2`. Icons come from the same `@asc_icon_<state>` options above, so overriding one (e.g. `@asc_icon_done`) changes both the window labels and this summary. |
+
+To render exactly that summary in your status bar:
+
+```tmux
+set -g status-right '#{?@asc_counts_summary,#{@asc_counts_summary} ,}%H:%M'
+```
+
+Like the pane/window/session options, these are only set while at least one agent is in that
+state, and are unset again once none are (or `@asc_enabled` is turned off).
 
 ## Jump to agent
 

@@ -67,3 +67,20 @@ teardown() {
 	[ -d "$dir" ]
 	[[ "$dir" == "$XDG_STATE_HOME"* ]]
 }
+
+@test "asc_seed_icon_defaults sets every known state's icon option" {
+	asc_seed_icon_defaults
+	[ "$(asc_tmux show-options -g -v @asc_icon_blocked)" = "?" ]
+	[ "$(asc_tmux show-options -g -v @asc_icon_active)" = "*" ]
+	[ "$(asc_tmux show-options -g -v @asc_icon_done)" = "-" ]
+	[ "$(asc_tmux show-options -g -v @asc_icon_stopped)" = "x" ]
+	[ "$(asc_tmux show-options -g -v @asc_icon_unknown)" = "." ]
+}
+
+@test "asc_seed_icon_defaults never overwrites an option the user already set" {
+	asc_tmux set-option -g @asc_icon_done "✓"
+	asc_seed_icon_defaults
+	[ "$(asc_tmux show-options -g -v @asc_icon_done)" = "✓" ]
+	# untouched states still get seeded
+	[ "$(asc_tmux show-options -g -v @asc_icon_active)" = "*" ]
+}

@@ -13,6 +13,7 @@ PANE_SNAPSHOT="$(asc_state_dir)/last-panes"
 WINDOW_SNAPSHOT="$(asc_state_dir)/last-windows"
 SESSION_SNAPSHOT="$(asc_state_dir)/last-sessions"
 RATELIMIT_SNAPSHOT="$(asc_state_dir)/last-ratelimit-options"
+COUNT_SNAPSHOT="$(asc_state_dir)/last-count-options"
 
 # asc_clear_scope <flag(-p|-w|"")> <id> unsets the three @asc_<scope>_* options at <id>.
 asc_clear_scope() {
@@ -53,7 +54,13 @@ asc_clear_all() {
 			tmux set-option -g -u "$name" 2>/dev/null || true
 		done <"$RATELIMIT_SNAPSHOT"
 	fi
-	rm -f "$PANE_SNAPSHOT" "$WINDOW_SNAPSHOT" "$SESSION_SNAPSHOT" "$RATELIMIT_SNAPSHOT"
+	if [ -f "$COUNT_SNAPSHOT" ]; then
+		while IFS= read -r name; do
+			[ -n "$name" ] || continue
+			tmux set-option -g -u "$name" 2>/dev/null || true
+		done <"$COUNT_SNAPSHOT"
+	fi
+	rm -f "$PANE_SNAPSHOT" "$WINDOW_SNAPSHOT" "$SESSION_SNAPSHOT" "$RATELIMIT_SNAPSHOT" "$COUNT_SNAPSHOT"
 }
 
 if ! command -v tmux >/dev/null 2>&1; then
@@ -96,7 +103,8 @@ WINDOW_BEST="$(mktemp)"
 SESSION_BEST="$(mktemp)"
 CUR_RATELIMIT_FILE="$(mktemp)"
 RATELIMIT_SUMMARY="$(mktemp)"
-trap 'rm -f "$CUR_PANES_FILE" "$CUR_WINDOWS_FILE" "$CUR_SESSIONS_FILE" "$WINDOW_BEST" "$SESSION_BEST" "$CUR_RATELIMIT_FILE" "$RATELIMIT_SUMMARY"' EXIT
+CUR_COUNT_FILE="$(mktemp)"
+trap 'rm -f "$CUR_PANES_FILE" "$CUR_WINDOWS_FILE" "$CUR_SESSIONS_FILE" "$WINDOW_BEST" "$SESSION_BEST" "$CUR_RATELIMIT_FILE" "$RATELIMIT_SUMMARY" "$CUR_COUNT_FILE"' EXIT
 
 asc_track_best() {
 	# asc_track_best <best-file> <id> <priority> <state>
@@ -194,6 +202,8 @@ asc_append_summary_part() {
 	fi
 }
 
+RATELIMIT_NOW="$(date -u +%FT%TZ 2>/dev/null || true)"
+
 if [ -n "$RATELIMIT_ROWS" ]; then
 	while IFS=$'\t' read -r provider label pct resets_in resets_at; do
 		[ -n "$provider" ] && [ -n "$label" ] || continue
@@ -203,6 +213,14 @@ if [ -n "$RATELIMIT_ROWS" ]; then
 
 		tmux set-option -g "${opt_prefix}_pct" "${pct}%" 2>/dev/null || true
 		printf '%s\n' "${opt_prefix}_pct" >>"$CUR_RATELIMIT_FILE"
+
+		# Last-write timestamp: lets a stuck/hung refresh loop be diagnosed
+		# from tmux directly (`tmux show-options -g | grep updated_at`)
+		# instead of only noticing the displayed value looks wrong.
+		if [ -n "$RATELIMIT_NOW" ]; then
+			tmux set-option -g "${opt_prefix}_updated_at" "$RATELIMIT_NOW" 2>/dev/null || true
+			printf '%s\n' "${opt_prefix}_updated_at" >>"$CUR_RATELIMIT_FILE"
+		fi
 
 		if [ -n "$resets_in" ]; then
 			tmux set-option -g "${opt_prefix}_resets_in" "$resets_in" 2>/dev/null || true
@@ -225,6 +243,46 @@ if [ -s "$RATELIMIT_SUMMARY" ]; then
 		tmux set-option -g "@asc_ratelimit_${provider_key}_summary" "$summary" 2>/dev/null || true
 		printf '%s\n' "@asc_ratelimit_${provider_key}_summary" >>"$CUR_RATELIMIT_FILE"
 	done <"$RATELIMIT_SUMMARY"
+fi
+
+# Aggregate counts of tracked agents per state (across all providers/
+# multiplexers, not just tmux-tracked ones -- unlike the pane/window/session
+# bubbling above, a count of "how many agents are blocked" isn't scoped to
+# any one pane), plus a pre-joined "<icon><count> ..." summary in the same
+# priority order used for bubbling (blocked > active > done > unknown >
+# stopped), so a status bar can show e.g. "?1 *3 -2" without its own logic.
+COUNT_ROWS="$(printf '%s' "$LIST_JSON" | jq -r '
+  [.[] | .status.state] | group_by(.) | map({state: .[0], count: length})
+  | .[] | [.state, (.count|tostring)] | @tsv
+' 2>/dev/null || true)"
+
+COUNTS_BY_STATE="$(mktemp)"
+trap 'rm -f "$CUR_PANES_FILE" "$CUR_WINDOWS_FILE" "$CUR_SESSIONS_FILE" "$WINDOW_BEST" "$SESSION_BEST" "$CUR_RATELIMIT_FILE" "$RATELIMIT_SUMMARY" "$CUR_COUNT_FILE" "$COUNTS_BY_STATE"' EXIT
+
+if [ -n "$COUNT_ROWS" ]; then
+	while IFS=$'\t' read -r state count; do
+		[ -n "$state" ] || continue
+		tmux set-option -g "@asc_count_${state}" "$count" 2>/dev/null || true
+		printf '%s\n' "@asc_count_${state}" >>"$CUR_COUNT_FILE"
+		printf '%s\t%s\n' "$state" "$count" >>"$COUNTS_BY_STATE"
+	done <<<"$COUNT_ROWS"
+fi
+
+COUNTS_SUMMARY_PARTS=""
+for state in $ASC_KNOWN_STATES; do
+	count="$(awk -F'\t' -v s="$state" '$1==s{print $2}' "$COUNTS_BY_STATE" 2>/dev/null | head -n1)"
+	[ -n "$count" ] && [ "$count" -gt 0 ] || continue
+	icon="$(asc_icon "$state")"
+	if [ -n "$COUNTS_SUMMARY_PARTS" ]; then
+		COUNTS_SUMMARY_PARTS="$COUNTS_SUMMARY_PARTS ${icon}${count}"
+	else
+		COUNTS_SUMMARY_PARTS="${icon}${count}"
+	fi
+done
+
+if [ -n "$COUNTS_SUMMARY_PARTS" ]; then
+	tmux set-option -g @asc_counts_summary "$COUNTS_SUMMARY_PARTS" 2>/dev/null || true
+	printf '%s\n' "@asc_counts_summary" >>"$CUR_COUNT_FILE"
 fi
 
 # Unset options for anything tracked last tick but absent this tick.
@@ -260,9 +318,21 @@ if [ -f "$RATELIMIT_SNAPSHOT" ]; then
 	done <"$RATELIMIT_SNAPSHOT"
 fi
 
+# Count globals no longer reported (a state has zero agents this tick, or
+# @asc_enabled toggled off and back on) get explicitly unset too.
+if [ -f "$COUNT_SNAPSHOT" ]; then
+	while IFS= read -r name; do
+		[ -n "$name" ] || continue
+		if ! grep -qxF "$name" "$CUR_COUNT_FILE" 2>/dev/null; then
+			tmux set-option -g -u "$name" 2>/dev/null || true
+		fi
+	done <"$COUNT_SNAPSHOT"
+fi
+
 cp "$CUR_PANES_FILE" "$PANE_SNAPSHOT" 2>/dev/null || true
 cp "$CUR_WINDOWS_FILE" "$WINDOW_SNAPSHOT" 2>/dev/null || true
 cp "$CUR_SESSIONS_FILE" "$SESSION_SNAPSHOT" 2>/dev/null || true
 cp "$CUR_RATELIMIT_FILE" "$RATELIMIT_SNAPSHOT" 2>/dev/null || true
+cp "$CUR_COUNT_FILE" "$COUNT_SNAPSHOT" 2>/dev/null || true
 
-rm -f "$WINDOW_BEST" "$SESSION_BEST"
+rm -f "$WINDOW_BEST" "$SESSION_BEST" "$COUNTS_BY_STATE"

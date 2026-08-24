@@ -17,6 +17,13 @@ SCRIPTS_DIR="$CURRENT_DIR/scripts"
 source "$SCRIPTS_DIR/lib.sh"
 
 main() {
+	# Seed @asc_icon_<state> defaults unconditionally: this only ever fills
+	# in options the user hasn't already set (see asc_seed_icon_defaults),
+	# so it's safe regardless of @asc_enabled, and it's what lets a status
+	# format reference e.g. #{@asc_icon_active} directly without the user
+	# having to `set -g` every state themselves.
+	asc_seed_icon_defaults
+
 	if ! asc_enabled; then
 		return 0
 	fi

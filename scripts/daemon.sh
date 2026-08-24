@@ -10,6 +10,8 @@ SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" >/dev/null 2>&1 && pwd)"
 source "$SCRIPT_DIR/lib.sh"
 
 PIDFILE="$(asc_state_dir)/daemon.pid"
+LOGFILE="$(asc_state_dir)/daemon.log"
+: >"$LOGFILE" 2>/dev/null || true
 
 asc_kill_stale_daemon() {
 	[ -f "$PIDFILE" ] || return 0
@@ -40,10 +42,30 @@ trap cleanup EXIT
 trap 'cleanup; exit 0' INT TERM
 
 while true; do
-	"$SCRIPT_DIR/refresh.sh" || true
 	interval="$(asc_get_option refresh_interval 5)"
 	case "$interval" in
 	'' | *[!0-9]*) interval=5 ;;
 	esac
+
+	# Bound each tick so a hang inside refresh.sh (a wedged agent-status or
+	# tmux subcommand) can't freeze every @asc_* option at its last value
+	# forever with no visibility - the loop just moves on to the next tick
+	# and logs what happened instead of silently swallowing it.
+	timeout_secs=$((interval * 5))
+	[ "$timeout_secs" -ge 10 ] || timeout_secs=10
+	if command -v timeout >/dev/null 2>&1; then
+		timeout "$timeout_secs" "$SCRIPT_DIR/refresh.sh" 2>>"$LOGFILE"
+		status=$?
+		if [ "$status" -eq 124 ]; then
+			printf '%s refresh.sh timed out after %ss\n' "$(date -u +%FT%TZ 2>/dev/null || true)" "$timeout_secs" >>"$LOGFILE"
+		elif [ "$status" -ne 0 ]; then
+			printf '%s refresh.sh exited %s\n' "$(date -u +%FT%TZ 2>/dev/null || true)" "$status" >>"$LOGFILE"
+		fi
+	else
+		"$SCRIPT_DIR/refresh.sh" 2>>"$LOGFILE"
+		status=$?
+		[ "$status" -eq 0 ] || printf '%s refresh.sh exited %s\n' "$(date -u +%FT%TZ 2>/dev/null || true)" "$status" >>"$LOGFILE"
+	fi
+
 	sleep "$interval"
 done
