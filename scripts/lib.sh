@@ -158,10 +158,15 @@ asc_sanitize_key() {
 
 # asc_state_dir prints (and ensures exists) the scratch directory used to
 # persist state across refresh ticks (e.g. the previous-targets snapshot),
-# honoring $XDG_STATE_HOME per XDG Base Directory conventions.
+# honoring $XDG_STATE_HOME per XDG Base Directory conventions. The directory
+# is per tmux server (keyed by the socket name in $TMUX) so a second server
+# loading the same config neither kills this server's daemon nor shares its
+# snapshots.
 asc_state_dir() {
 	local base="${XDG_STATE_HOME:-$HOME/.local/state}"
-	local dir="$base/tmux-asc-binder"
+	local socket="${TMUX%%,*}"
+	socket="${socket##*/}"
+	local dir="$base/tmux-asc-binder/${socket:-default}"
 	mkdir -p "$dir" 2>/dev/null || true
 	printf '%s' "$dir"
 }

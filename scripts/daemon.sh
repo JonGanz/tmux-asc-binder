@@ -42,6 +42,10 @@ trap cleanup EXIT
 trap 'cleanup; exit 0' INT TERM
 
 while true; do
+	# Exit when the tmux server this daemon serves is gone; otherwise every
+	# tmux call would hit a dead socket and fail silently forever.
+	tmux display-message -p '' >/dev/null 2>&1 || exit 0
+
 	interval="$(asc_get_option refresh_interval 5)"
 	case "$interval" in
 	'' | *[!0-9]*) interval=5 ;;

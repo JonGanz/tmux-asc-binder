@@ -83,7 +83,7 @@ EOF
 	count="$(wc -l <"$CALL_LOG")"
 	[ "$count" -ge 2 ]
 	# ...and the failure is visible in the daemon log rather than swallowed.
-	grep -q "refresh.sh exited 1" "$TEST_STATE_HOME/tmux-asc-binder/daemon.log"
+	grep -q "refresh.sh exited 1" "$TEST_STATE_HOME/tmux-asc-binder/default/daemon.log"
 }
 
 @test "daemon.sh kills a stale/duplicate daemon before starting its own loop" {
@@ -113,4 +113,23 @@ EOF
 	kill "$DAEMON_PID" 2>/dev/null || true
 	wait "$DAEMON_PID" 2>/dev/null || true
 	unset DAEMON_PID
+}
+
+@test "daemon.sh exits once its tmux server is gone" {
+	asc_stub_counting_refresh
+	asc_tmux set-option -g @asc_refresh_interval 1
+
+	"$FAKE_SCRIPTS_DIR/daemon.sh" &
+	DAEMON_PID=$!
+	sleep 0.5
+	kill -0 "$DAEMON_PID"
+
+	asc_tmux kill-server
+
+	# Up to ~4s: the daemon notices at the top of its next tick.
+	for _ in $(seq 1 40); do
+		kill -0 "$DAEMON_PID" 2>/dev/null || break
+		sleep 0.1
+	done
+	! kill -0 "$DAEMON_PID" 2>/dev/null
 }
