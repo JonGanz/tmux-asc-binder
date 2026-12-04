@@ -3,6 +3,10 @@
 # compute per-pane/window/session state (bubbling up the highest-priority
 # state per window/session), and apply/clear the corresponding @asc_* tmux
 # user-options. Safe to run standalone and repeatedly (idempotent).
+#
+# Cost model: every tmux change is queued (asc_queue) and applied by one
+# asc_flush, and all grouping/bubbling happens inside jq, so a tick spawns a
+# fixed handful of processes regardless of how many agents are tracked.
 set -uo pipefail
 
 SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" >/dev/null 2>&1 && pwd)"
@@ -15,52 +19,106 @@ SESSION_SNAPSHOT="$(asc_state_dir)/last-sessions"
 RATELIMIT_SNAPSHOT="$(asc_state_dir)/last-ratelimit-options"
 COUNT_SNAPSHOT="$(asc_state_dir)/last-count-options"
 
-# asc_clear_scope <flag(-p|-w|"")> <id> unsets the three @asc_<scope>_* options at <id>.
-asc_clear_scope() {
-	local flag="$1" id="$2" prefix="$3"
-	if [ -n "$flag" ]; then
-		tmux set-option "$flag" -u -t "$id" "@asc_${prefix}_state" 2>/dev/null || true
-		tmux set-option "$flag" -u -t "$id" "@asc_${prefix}_icon" 2>/dev/null || true
+# asc_clear_all unsets everything recorded in the snapshots, then forgets them.
+asc_clear_all() {
+	local id
+	while IFS= read -r id; do
+		[ -n "$id" ] && asc_queue_clear_scope pane "$id"
+	done < <(asc_read_lines "$PANE_SNAPSHOT")
+	while IFS= read -r id; do
+		[ -n "$id" ] && asc_queue_clear_scope window "$id"
+	done < <(asc_read_lines "$WINDOW_SNAPSHOT")
+	while IFS= read -r id; do
+		[ -n "$id" ] && asc_queue_clear_scope session "$id"
+	done < <(asc_read_lines "$SESSION_SNAPSHOT")
+	while IFS= read -r id; do
+		[ -n "$id" ] && asc_queue set-option -g -u "$id"
+	done < <(asc_read_lines "$RATELIMIT_SNAPSHOT" "$COUNT_SNAPSHOT")
+	asc_flush
+	rm -f "$PANE_SNAPSHOT" "$WINDOW_SNAPSHOT" "$SESSION_SNAPSHOT" "$RATELIMIT_SNAPSHOT" "$COUNT_SNAPSHOT"
+}
+
+# asc_icon_of <state> sets $ICON from the preloaded icon table; states
+# outside ASC_KNOWN_STATES get the built-in fallback glyph.
+asc_icon_of() {
+	local var="ICON_$1"
+	if [ -n "${!var+x}" ]; then
+		ICON="${!var}"
 	else
-		tmux set-option -u -t "$id" "@asc_${prefix}_state" 2>/dev/null || true
-		tmux set-option -u -t "$id" "@asc_${prefix}_icon" 2>/dev/null || true
+		ICON="$(asc_default_icon "$1")"
 	fi
 }
 
-asc_clear_all() {
-	if [ -f "$PANE_SNAPSHOT" ]; then
-		while IFS= read -r id; do
-			[ -n "$id" ] || continue
-			tmux set-option -p -u -t "$id" @asc_pane_state 2>/dev/null || true
-			tmux set-option -p -u -t "$id" @asc_pane_icon 2>/dev/null || true
-			tmux set-option -p -u -t "$id" @asc_pane_session_id 2>/dev/null || true
-		done <"$PANE_SNAPSHOT"
-	fi
-	if [ -f "$WINDOW_SNAPSHOT" ]; then
-		while IFS= read -r id; do
-			[ -n "$id" ] || continue
-			asc_clear_scope -w "$id" window
-		done <"$WINDOW_SNAPSHOT"
-	fi
-	if [ -f "$SESSION_SNAPSHOT" ]; then
-		while IFS= read -r id; do
-			[ -n "$id" ] || continue
-			asc_clear_scope "" "$id" session
-		done <"$SESSION_SNAPSHOT"
-	fi
-	if [ -f "$RATELIMIT_SNAPSHOT" ]; then
-		while IFS= read -r name; do
-			[ -n "$name" ] || continue
-			tmux set-option -g -u "$name" 2>/dev/null || true
-		done <"$RATELIMIT_SNAPSHOT"
-	fi
-	if [ -f "$COUNT_SNAPSHOT" ]; then
-		while IFS= read -r name; do
-			[ -n "$name" ] || continue
-			tmux set-option -g -u "$name" 2>/dev/null || true
-		done <"$COUNT_SNAPSHOT"
-	fi
-	rm -f "$PANE_SNAPSHOT" "$WINDOW_SNAPSHOT" "$SESSION_SNAPSHOT" "$RATELIMIT_SNAPSHOT" "$COUNT_SNAPSHOT"
+# asc_in_list <id> <newline-list> reports via exit status whether <id> is a line of the list.
+asc_in_list() {
+	case $'\n'"$2" in
+	*$'\n'"$1"$'\n'*) return 0 ;;
+	*) return 1 ;;
+	esac
+}
+
+# asc_load_icons reads every @asc_icon_<state> in one tmux call into
+# ICON_<state> variables, falling back to the built-in glyph when unset.
+asc_load_icons() {
+	local state fmt="" values value
+	for state in $ASC_KNOWN_STATES; do
+		fmt+="#{@asc_icon_${state}}"$'\t'
+	done
+	values="$(tmux display-message -p "$fmt" 2>/dev/null || true)"
+	for state in $ASC_KNOWN_STATES; do
+		value="${values%%$'\t'*}"
+		values="${values#*$'\t'}"
+		printf -v "ICON_${state}" '%s' "${value:-$(asc_default_icon "$state")}"
+	done
+}
+
+# asc_queue_clear_scope <pane|window|session> <id> queues unsets for the scope's options.
+asc_queue_clear_scope() {
+	local scope="$1" id="$2"
+	case "$scope" in
+	pane)
+		asc_queue set-option -p -u -t "$id" @asc_pane_state
+		asc_queue set-option -p -u -t "$id" @asc_pane_icon
+		asc_queue set-option -p -u -t "$id" @asc_pane_session_id
+		;;
+	window)
+		asc_queue set-option -w -u -t "$id" @asc_window_state
+		asc_queue set-option -w -u -t "$id" @asc_window_icon
+		;;
+	session)
+		asc_queue set-option -u -t "$id" @asc_session_state
+		asc_queue set-option -u -t "$id" @asc_session_icon
+		;;
+	esac
+}
+
+# asc_queue_stale <scope> <snapshot-file> <current-list> queues unsets for ids
+# tracked last tick but absent now.
+asc_queue_stale() {
+	local scope="$1" prev_file="$2" current="$3" id
+	while IFS= read -r id; do
+		[ -n "$id" ] || continue
+		asc_in_list "$id" "$current" || asc_queue_clear_scope "$scope" "$id"
+	done < <(asc_read_lines "$prev_file")
+}
+
+# asc_queue_stale_globals <snapshot-file> <current-list> queues global-option
+# unsets for names tracked last tick but absent now.
+asc_queue_stale_globals() {
+	local prev_file="$1" current="$2" name
+	while IFS= read -r name; do
+		[ -n "$name" ] || continue
+		asc_in_list "$name" "$current" || asc_queue set-option -g -u "$name"
+	done < <(asc_read_lines "$prev_file")
+}
+
+# asc_read_lines <file>... prints the files that exist; silent for missing ones.
+asc_read_lines() {
+	local f
+	for f in "$@"; do
+		[ -f "$f" ] && cat "$f"
+	done
+	return 0
 }
 
 if ! command -v tmux >/dev/null 2>&1; then
@@ -78,94 +136,92 @@ if [ -z "$BIN" ]; then
 fi
 
 LIST_JSON="$("$BIN" list --json 2>/dev/null || true)"
-if [ -z "$LIST_JSON" ]; then
-	LIST_JSON="[]"
-fi
+[ -n "$LIST_JSON" ] || LIST_JSON="[]"
 
-# pane_id \t window_id \t session_id \t state \t priority \t asc_session_id
-ROWS="$(printf '%s' "$LIST_JSON" | jq -r '
-  .[]
-  | select(.status.multiplexer.type == "tmux")
-  | select((.status.multiplexer.pane_id // "") != "")
-  | [.status.multiplexer.pane_id, .status.multiplexer.window_id, .status.multiplexer.session_id, .status.state, .status.session_id]
-  | @tsv
-' 2>/dev/null || true)"
-
-CUR_PANES_FILE="$(mktemp)"
-CUR_WINDOWS_FILE="$(mktemp)"
-CUR_SESSIONS_FILE="$(mktemp)"
-trap 'rm -f "$CUR_PANES_FILE" "$CUR_WINDOWS_FILE" "$CUR_SESSIONS_FILE"' EXIT
-
-# window_id/session_id -> best (priority, state) seen so far, tracked via
-# plain files (one "id\tpriority\tstate" line per id) rather than bash
-# associative arrays, so this runs under bash 3.2 (stock macOS) too.
-WINDOW_BEST="$(mktemp)"
-SESSION_BEST="$(mktemp)"
-CUR_RATELIMIT_FILE="$(mktemp)"
-RATELIMIT_SUMMARY="$(mktemp)"
-CUR_COUNT_FILE="$(mktemp)"
-trap 'rm -f "$CUR_PANES_FILE" "$CUR_WINDOWS_FILE" "$CUR_SESSIONS_FILE" "$WINDOW_BEST" "$SESSION_BEST" "$CUR_RATELIMIT_FILE" "$RATELIMIT_SUMMARY" "$CUR_COUNT_FILE"' EXIT
-
-asc_track_best() {
-	# asc_track_best <best-file> <id> <priority> <state>
-	local best_file="$1" id="$2" prio="$3" state="$4"
-	local existing
-	existing="$(awk -F'\t' -v id="$id" '$1==id{print $2}' "$best_file" 2>/dev/null | head -n1)"
-	if [ -z "$existing" ] || [ "$prio" -gt "$existing" ]; then
-		grep -v -F -- "$(printf '%s\t' "$id")" "$best_file" 2>/dev/null >"${best_file}.tmp" || true
-		mv "${best_file}.tmp" "$best_file"
-		printf '%s\t%s\t%s\n' "$id" "$prio" "$state" >>"$best_file"
-	fi
-}
-
-if [ -n "$ROWS" ]; then
-	while IFS=$'\t' read -r pane_id window_id session_id state asc_session_id; do
-		[ -n "$pane_id" ] || continue
-		icon="$(asc_icon "$state")"
-		tmux set-option -p -t "$pane_id" @asc_pane_state "$state" 2>/dev/null || true
-		tmux set-option -p -t "$pane_id" @asc_pane_icon "$icon" 2>/dev/null || true
-		tmux set-option -p -t "$pane_id" @asc_pane_session_id "$asc_session_id" 2>/dev/null || true
-		printf '%s\n' "$pane_id" >>"$CUR_PANES_FILE"
-
-		if [ -n "$window_id" ]; then
-			prio="$(asc_priority "$state")"
-			asc_track_best "$WINDOW_BEST" "$window_id" "$prio" "$state"
-		fi
-		if [ -n "$session_id" ]; then
-			prio="$(asc_priority "$state")"
-			asc_track_best "$SESSION_BEST" "$session_id" "$prio" "$state"
-		fi
-	done <<<"$ROWS"
-fi
-
-if [ -s "$WINDOW_BEST" ]; then
-	while IFS=$'\t' read -r window_id _prio state; do
-		[ -n "$window_id" ] || continue
-		icon="$(asc_icon "$state")"
-		tmux set-option -w -t "$window_id" @asc_window_state "$state" 2>/dev/null || true
-		tmux set-option -w -t "$window_id" @asc_window_icon "$icon" 2>/dev/null || true
-		printf '%s\n' "$window_id" >>"$CUR_WINDOWS_FILE"
-	done <"$WINDOW_BEST"
-fi
-
-if [ -s "$SESSION_BEST" ]; then
-	while IFS=$'\t' read -r session_id _prio state; do
-		[ -n "$session_id" ] || continue
-		icon="$(asc_icon "$state")"
-		tmux set-option -t "$session_id" @asc_session_state "$state" 2>/dev/null || true
-		tmux set-option -t "$session_id" @asc_session_icon "$icon" 2>/dev/null || true
-		printf '%s\n' "$session_id" >>"$CUR_SESSIONS_FILE"
-	done <"$SESSION_BEST"
-fi
-
-# Account-level rate limits (e.g. Claude's 5h/7d usage windows): these apply
-# to the whole account, not any one pane/window/session, so they're exposed
-# as global options keyed by provider (and window label).
 RATELIMIT_JSON="$("$BIN" rate-limits --json 2>/dev/null || true)"
 [ -n "$RATELIMIT_JSON" ] || RATELIMIT_JSON="[]"
 
-# provider \t label \t pct \t resets_in \t resets_at
-RATELIMIT_ROWS="$(printf '%s' "$RATELIMIT_JSON" | jq -r '
+asc_load_icons
+
+# One jq pass over the agent list. Output rows, tab separated:
+#   P <pane_id> <state> <asc_session_id>   tracked tmux pane
+#   W <window_id> <state>                  best state in a window
+#   S <session_id> <state>                 best state in a session
+#   C <state> <count> <known 1|0>          agents per state, known states first
+# "Best" = highest priority, first seen on ties. Priority comes from
+# ASC_KNOWN_STATES (earlier = higher), unknown states rank 0.
+LIST_ROWS="$(jq -r --arg order "$ASC_KNOWN_STATES" '
+  ($order | split(" ")) as $known
+  | def prio: . as $s | ($known | index($s)) as $i | if $i == null then 0 else ($known | length) - 1 - $i end;
+  def best(idkey): map(select(.[idkey] != "")) | group_by(.[idkey])
+    | map(sort_by(-(.state | prio)) | .[0]);
+  [.[] | select(.status.multiplexer.type == "tmux")
+       | select((.status.multiplexer.pane_id // "") != "")
+       | {pane: .status.multiplexer.pane_id,
+          window: (.status.multiplexer.window_id // ""),
+          session: (.status.multiplexer.session_id // ""),
+          state: .status.state,
+          asc: .status.session_id}] as $rows
+  | ($rows[] | ["P", .pane, .state, .asc]),
+    ($rows | best("window")[] | ["W", .window, .state]),
+    ($rows | best("session")[] | ["S", .session, .state]),
+    ([.[] | .status.state] | group_by(.)
+      | map(.[0] as $s | {state: $s, count: length, rank: ($known | index($s))})
+      | sort_by(.rank // 99)[]
+      | ["C", .state, (.count | tostring), (if .rank == null then "0" else "1" end)])
+  | @tsv
+' <<<"$LIST_JSON" 2>/dev/null || true)"
+
+CUR_PANES=""
+CUR_WINDOWS=""
+CUR_SESSIONS=""
+CUR_COUNTS=""
+COUNTS_SUMMARY=""
+
+while IFS=$'\t' read -r kind a b c; do
+	case "$kind" in
+	P)
+		asc_icon_of "$b"
+		asc_queue set-option -p -t "$a" @asc_pane_state "$b"
+		asc_queue set-option -p -t "$a" @asc_pane_icon "$ICON"
+		asc_queue set-option -p -t "$a" @asc_pane_session_id "$c"
+		CUR_PANES+="$a"$'\n'
+		;;
+	W)
+		asc_icon_of "$b"
+		asc_queue set-option -w -t "$a" @asc_window_state "$b"
+		asc_queue set-option -w -t "$a" @asc_window_icon "$ICON"
+		CUR_WINDOWS+="$a"$'\n'
+		;;
+	S)
+		asc_icon_of "$b"
+		asc_queue set-option -t "$a" @asc_session_state "$b"
+		asc_queue set-option -t "$a" @asc_session_icon "$ICON"
+		CUR_SESSIONS+="$a"$'\n'
+		;;
+	C)
+		# Aggregate counts cover all providers/multiplexers, not just tmux-tracked
+		# ones. The summary ("?1 *3 -2") lists known states in priority order.
+		asc_queue set-option -g "@asc_count_${a}" "$b"
+		CUR_COUNTS+="@asc_count_${a}"$'\n'
+		if [ "$c" = "1" ] && [ "$b" -gt 0 ]; then
+			asc_icon_of "$a"
+			COUNTS_SUMMARY+="${COUNTS_SUMMARY:+ }${ICON}${b}"
+		fi
+		;;
+	esac
+done <<<"$LIST_ROWS"
+
+if [ -n "$COUNTS_SUMMARY" ]; then
+	asc_queue set-option -g @asc_counts_summary "$COUNTS_SUMMARY"
+	CUR_COUNTS+="@asc_counts_summary"$'\n'
+fi
+
+# Account-level rate limits (e.g. Claude's 5h/7d usage windows) apply to the
+# whole account, so they are global options keyed by provider and window label.
+# Rows: O <name> <value> (an option), M <provider_key> <summary> (joined text).
+RATELIMIT_NOW="$(date -u +%FT%TZ 2>/dev/null || true)"
+RATELIMIT_ROWS="$(jq -r --arg now "$RATELIMIT_NOW" '
   def fmtdur(secs):
     if secs == null then ""
     elif secs <= 0 then "0m"
@@ -178,161 +234,50 @@ RATELIMIT_ROWS="$(printf '%s' "$RATELIMIT_JSON" | jq -r '
         else "\($m)m"
         end
     end;
-  .[] as $rec
-  | $rec.provider as $provider
-  | $rec.windows[]
-  | ((.percent_used + 0.5) | floor) as $pct
-  | (if .resets_at then (try (.resets_at | fromdateiso8601) catch null) else null end) as $resets_epoch
-  | (if $resets_epoch then ($resets_epoch - now) else null end) as $secs
-  | [$provider, .label, ($pct | tostring), fmtdur($secs), (.resets_at // "")]
+  def key: gsub("[^A-Za-z0-9_]"; "_");
+  [.[] as $rec
+   | $rec.windows[]
+   | ((.percent_used + 0.5) | floor) as $pct
+   | (if .resets_at then (try (.resets_at | fromdateiso8601) catch null) else null end) as $epoch
+   | (if $epoch then ($epoch - now) else null end) as $secs
+   | {provider: ($rec.provider | key), label: .label, label_key: (.label | key),
+      pct: ($pct | tostring), resets_in: fmtdur($secs), resets_at: (.resets_at // "")}] as $w
+  | ($w[] | "@asc_ratelimit_\(.provider)_\(.label_key)" as $p
+      | ["O", "\($p)_pct", "\(.pct)%"],
+        (if $now != "" then ["O", "\($p)_updated_at", $now] else empty end),
+        (if .resets_in != "" then ["O", "\($p)_resets_in", .resets_in] else empty end),
+        (if .resets_at != "" then ["O", "\($p)_resets_at", .resets_at] else empty end)),
+    ($w | group_by(.provider)[]
+      | ["M", .[0].provider,
+         (map("\(.label) \(.pct)%" + (if .resets_in != "" then " \(.resets_in)" else "" end)) | join(" | "))])
   | @tsv
-' 2>/dev/null || true)"
+' <<<"$RATELIMIT_JSON" 2>/dev/null || true)"
 
-asc_append_summary_part() {
-	# asc_append_summary_part <summary-file> <provider> <part>
-	local summary_file="$1" provider="$2" part="$3"
-	local existing
-	existing="$(awk -F'\t' -v p="$provider" '$1==p{print $2}' "$summary_file" 2>/dev/null | head -n1)"
-	grep -v -F -- "$(printf '%s\t' "$provider")" "$summary_file" 2>/dev/null >"${summary_file}.tmp" || true
-	mv "${summary_file}.tmp" "$summary_file"
-	if [ -n "$existing" ]; then
-		printf '%s\t%s | %s\n' "$provider" "$existing" "$part" >>"$summary_file"
-	else
-		printf '%s\t%s\n' "$provider" "$part" >>"$summary_file"
-	fi
-}
-
-RATELIMIT_NOW="$(date -u +%FT%TZ 2>/dev/null || true)"
-
-if [ -n "$RATELIMIT_ROWS" ]; then
-	while IFS=$'\t' read -r provider label pct resets_in resets_at; do
-		[ -n "$provider" ] && [ -n "$label" ] || continue
-		provider_key="$(asc_sanitize_key "$provider")"
-		label_key="$(asc_sanitize_key "$label")"
-		opt_prefix="@asc_ratelimit_${provider_key}_${label_key}"
-
-		tmux set-option -g "${opt_prefix}_pct" "${pct}%" 2>/dev/null || true
-		printf '%s\n' "${opt_prefix}_pct" >>"$CUR_RATELIMIT_FILE"
-
-		# Last-write timestamp: lets a stuck/hung refresh loop be diagnosed
-		# from tmux directly (`tmux show-options -g | grep updated_at`)
-		# instead of only noticing the displayed value looks wrong.
-		if [ -n "$RATELIMIT_NOW" ]; then
-			tmux set-option -g "${opt_prefix}_updated_at" "$RATELIMIT_NOW" 2>/dev/null || true
-			printf '%s\n' "${opt_prefix}_updated_at" >>"$CUR_RATELIMIT_FILE"
-		fi
-
-		if [ -n "$resets_in" ]; then
-			tmux set-option -g "${opt_prefix}_resets_in" "$resets_in" 2>/dev/null || true
-			printf '%s\n' "${opt_prefix}_resets_in" >>"$CUR_RATELIMIT_FILE"
-		fi
-		if [ -n "$resets_at" ]; then
-			tmux set-option -g "${opt_prefix}_resets_at" "$resets_at" 2>/dev/null || true
-			printf '%s\n' "${opt_prefix}_resets_at" >>"$CUR_RATELIMIT_FILE"
-		fi
-
-		part="$label ${pct}%"
-		[ -n "$resets_in" ] && part="$part $resets_in"
-		asc_append_summary_part "$RATELIMIT_SUMMARY" "$provider_key" "$part"
-	done <<<"$RATELIMIT_ROWS"
-fi
-
-if [ -s "$RATELIMIT_SUMMARY" ]; then
-	while IFS=$'\t' read -r provider_key summary; do
-		[ -n "$provider_key" ] || continue
-		tmux set-option -g "@asc_ratelimit_${provider_key}_summary" "$summary" 2>/dev/null || true
-		printf '%s\n' "@asc_ratelimit_${provider_key}_summary" >>"$CUR_RATELIMIT_FILE"
-	done <"$RATELIMIT_SUMMARY"
-fi
-
-# Aggregate counts of tracked agents per state (across all providers/
-# multiplexers, not just tmux-tracked ones -- unlike the pane/window/session
-# bubbling above, a count of "how many agents are blocked" isn't scoped to
-# any one pane), plus a pre-joined "<icon><count> ..." summary in the same
-# priority order used for bubbling (blocked > active > done > unknown >
-# stopped), so a status bar can show e.g. "?1 *3 -2" without its own logic.
-COUNT_ROWS="$(printf '%s' "$LIST_JSON" | jq -r '
-  [.[] | .status.state] | group_by(.) | map({state: .[0], count: length})
-  | .[] | [.state, (.count|tostring)] | @tsv
-' 2>/dev/null || true)"
-
-COUNTS_BY_STATE="$(mktemp)"
-trap 'rm -f "$CUR_PANES_FILE" "$CUR_WINDOWS_FILE" "$CUR_SESSIONS_FILE" "$WINDOW_BEST" "$SESSION_BEST" "$CUR_RATELIMIT_FILE" "$RATELIMIT_SUMMARY" "$CUR_COUNT_FILE" "$COUNTS_BY_STATE"' EXIT
-
-if [ -n "$COUNT_ROWS" ]; then
-	while IFS=$'\t' read -r state count; do
-		[ -n "$state" ] || continue
-		tmux set-option -g "@asc_count_${state}" "$count" 2>/dev/null || true
-		printf '%s\n' "@asc_count_${state}" >>"$CUR_COUNT_FILE"
-		printf '%s\t%s\n' "$state" "$count" >>"$COUNTS_BY_STATE"
-	done <<<"$COUNT_ROWS"
-fi
-
-COUNTS_SUMMARY_PARTS=""
-for state in $ASC_KNOWN_STATES; do
-	count="$(awk -F'\t' -v s="$state" '$1==s{print $2}' "$COUNTS_BY_STATE" 2>/dev/null | head -n1)"
-	[ -n "$count" ] && [ "$count" -gt 0 ] || continue
-	icon="$(asc_icon "$state")"
-	if [ -n "$COUNTS_SUMMARY_PARTS" ]; then
-		COUNTS_SUMMARY_PARTS="$COUNTS_SUMMARY_PARTS ${icon}${count}"
-	else
-		COUNTS_SUMMARY_PARTS="${icon}${count}"
-	fi
-done
-
-if [ -n "$COUNTS_SUMMARY_PARTS" ]; then
-	tmux set-option -g @asc_counts_summary "$COUNTS_SUMMARY_PARTS" 2>/dev/null || true
-	printf '%s\n' "@asc_counts_summary" >>"$CUR_COUNT_FILE"
-fi
+CUR_RATELIMITS=""
+while IFS=$'\t' read -r kind a b; do
+	case "$kind" in
+	O)
+		asc_queue set-option -g "$a" "$b"
+		CUR_RATELIMITS+="$a"$'\n'
+		;;
+	M)
+		asc_queue set-option -g "@asc_ratelimit_${a}_summary" "$b"
+		CUR_RATELIMITS+="@asc_ratelimit_${a}_summary"$'\n'
+		;;
+	esac
+done <<<"$RATELIMIT_ROWS"
 
 # Unset options for anything tracked last tick but absent this tick.
-asc_unset_stale() {
-	local prev_file="$1" cur_file="$2" flag="$3" prefix="$4"
-	[ -f "$prev_file" ] || return 0
-	while IFS= read -r id; do
-		[ -n "$id" ] || continue
-		if ! grep -qxF "$id" "$cur_file" 2>/dev/null; then
-			if [ "$prefix" = "pane" ]; then
-				tmux set-option -p -u -t "$id" @asc_pane_state 2>/dev/null || true
-				tmux set-option -p -u -t "$id" @asc_pane_icon 2>/dev/null || true
-				tmux set-option -p -u -t "$id" @asc_pane_session_id 2>/dev/null || true
-			else
-				asc_clear_scope "$flag" "$id" "$prefix"
-			fi
-		fi
-	done <"$prev_file"
-}
+asc_queue_stale pane "$PANE_SNAPSHOT" "$CUR_PANES"
+asc_queue_stale window "$WINDOW_SNAPSHOT" "$CUR_WINDOWS"
+asc_queue_stale session "$SESSION_SNAPSHOT" "$CUR_SESSIONS"
+asc_queue_stale_globals "$RATELIMIT_SNAPSHOT" "$CUR_RATELIMITS"
+asc_queue_stale_globals "$COUNT_SNAPSHOT" "$CUR_COUNTS"
 
-asc_unset_stale "$PANE_SNAPSHOT" "$CUR_PANES_FILE" -p pane
-asc_unset_stale "$WINDOW_SNAPSHOT" "$CUR_WINDOWS_FILE" -w window
-asc_unset_stale "$SESSION_SNAPSHOT" "$CUR_SESSIONS_FILE" "" session
+asc_flush
 
-# Rate-limit globals no longer reported (provider/window disappeared, or
-# @asc_enabled toggled off and back on) get explicitly unset too.
-if [ -f "$RATELIMIT_SNAPSHOT" ]; then
-	while IFS= read -r name; do
-		[ -n "$name" ] || continue
-		if ! grep -qxF "$name" "$CUR_RATELIMIT_FILE" 2>/dev/null; then
-			tmux set-option -g -u "$name" 2>/dev/null || true
-		fi
-	done <"$RATELIMIT_SNAPSHOT"
-fi
-
-# Count globals no longer reported (a state has zero agents this tick, or
-# @asc_enabled toggled off and back on) get explicitly unset too.
-if [ -f "$COUNT_SNAPSHOT" ]; then
-	while IFS= read -r name; do
-		[ -n "$name" ] || continue
-		if ! grep -qxF "$name" "$CUR_COUNT_FILE" 2>/dev/null; then
-			tmux set-option -g -u "$name" 2>/dev/null || true
-		fi
-	done <"$COUNT_SNAPSHOT"
-fi
-
-cp "$CUR_PANES_FILE" "$PANE_SNAPSHOT" 2>/dev/null || true
-cp "$CUR_WINDOWS_FILE" "$WINDOW_SNAPSHOT" 2>/dev/null || true
-cp "$CUR_SESSIONS_FILE" "$SESSION_SNAPSHOT" 2>/dev/null || true
-cp "$CUR_RATELIMIT_FILE" "$RATELIMIT_SNAPSHOT" 2>/dev/null || true
-cp "$CUR_COUNT_FILE" "$COUNT_SNAPSHOT" 2>/dev/null || true
-
-rm -f "$WINDOW_BEST" "$SESSION_BEST" "$COUNTS_BY_STATE"
+printf '%s' "$CUR_PANES" >"$PANE_SNAPSHOT"
+printf '%s' "$CUR_WINDOWS" >"$WINDOW_SNAPSHOT"
+printf '%s' "$CUR_SESSIONS" >"$SESSION_SNAPSHOT"
+printf '%s' "$CUR_RATELIMITS" >"$RATELIMIT_SNAPSHOT"
+printf '%s' "$CUR_COUNTS" >"$COUNT_SNAPSHOT"

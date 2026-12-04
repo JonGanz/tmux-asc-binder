@@ -35,6 +35,32 @@ asc_get_option() {
 	fi
 }
 
+# asc_queue <tmux-command> [args...] appends one tmux command to
+# $ASC_QUEUE, quoting every word so ids and values pass through tmux's own
+# parser unchanged. Nothing runs until asc_flush, so a whole refresh tick
+# costs one tmux process instead of one per option.
+ASC_QUEUE=""
+asc_queue() {
+	local arg line=""
+	for arg in "$@"; do
+		arg="${arg//\\/\\\\}"
+		arg="${arg//\"/\\\"}"
+		arg="${arg//\$/\\\$}"
+		line+="\"$arg\" "
+	done
+	ASC_QUEUE+="${line% }"$'\n'
+}
+
+# asc_flush runs every queued command in a single `tmux source-file -`.
+# tmux keeps going after a failing command (e.g. unsetting an option on a
+# pane that just closed), matching the old per-call `|| true` behavior.
+asc_flush() {
+	if [ -n "$ASC_QUEUE" ]; then
+		printf '%s' "$ASC_QUEUE" | tmux source-file - 2>/dev/null || true
+	fi
+	ASC_QUEUE=""
+}
+
 # asc_enabled reports (via exit status) whether @asc_enabled is on (default: on).
 asc_enabled() {
 	local v
